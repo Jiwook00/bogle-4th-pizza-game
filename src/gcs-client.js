@@ -51,7 +51,8 @@ export function createGameClient({ baseUrl, gameKey }) {
     // 게임이 직렬화한 본문을 그대로 보낸다. 자동·수동 재시도에서 새 ID를 만들지 않는다.
     submitScore: (body) => call("/scores", { method: "POST", body }),
     getRankings(playerId, limit) {
-      const query = new URLSearchParams({ playerId, limit });
+      const query = new URLSearchParams({ limit });
+      if (playerId !== undefined) query.set("playerId", playerId);
       return call(`/rankings?${query}`);
     },
   };
