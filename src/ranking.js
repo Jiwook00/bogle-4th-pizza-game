@@ -1,22 +1,25 @@
-// ============================================================
-// 랭킹 — Supabase(PostgREST). 디바이스 ID 계정 모델.
-//
-// - 매 판 rankings에 계속 쌓는다(갱신·삭제 없음, RLS insert-only).
-// - 동일인 판정은 player_id(localStorage). 닉네임은 표시용일 뿐.
-// - "player당 최고점 한 줄" 랭킹은 읽는 시점에 leaderboard 뷰가 처리.
-// - 정렬: 점수 내림차순, 동점은 먼저 등록(created_at 오름차순)이 위.
-// ============================================================
+import { MAX_SCORE, ROUNDS } from "./config.js";
+import { createGameClient } from "./gcs-client.js";
 
-import { MAX_SCORE, SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
-
-const REST = `${SUPABASE_URL}/rest/v1/rankings`; // 쓰기(insert) 대상
-const VIEW = `${SUPABASE_URL}/rest/v1/leaderboard`; // 읽기(player당 최고 1줄)
-const EVENTS = `${SUPABASE_URL}/rest/v1/events`; // 퍼널 이벤트(visit/game_start/complete)
-const HEADERS = {
-  apikey: SUPABASE_ANON_KEY,
-  Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-  "Content-Type": "application/json",
-};
+let clientPromise;
+function gameClient() {
+  clientPromise ??= fetch("./game-server-config.json")
+    .then((response) => {
+      if (!response.ok) throw new Error("랭킹 설정을 불러올 수 없습니다.");
+      return response.json();
+    })
+    .then((config) => {
+      if (!config.baseUrl || !config.gameKey) {
+        throw new Error("랭킹 설정이 비어 있습니다.");
+      }
+      return createGameClient(config);
+    })
+    .catch((error) => {
+      clientPromise = undefined;
+      throw error;
+    });
+  return clientPromise;
+}
 
 const PID_KEY = "bogle4th_pid";
 
@@ -55,120 +58,54 @@ export function ensurePlayerId() {
   return id;
 }
 
-// 어뷰징 최소 검증(클라이언트): 총점 상한 + 라운드 합 일치.
-// 서버에서도 RLS CHECK(0~MAX_SCORE)로 한 번 더 막는다.
-export function validate(score, rounds) {
-  if (score > MAX_SCORE) return false;
-  const sum = rounds.reduce((s, r) => s + r, 0);
-  if (Math.abs(sum - score) > 2) return false; // 반올림 여유
-  return true;
-}
+const SCORED_ROUND_COUNT = ROUNDS.filter((r) => r.limit != null).length;
 
-// count=exact 헤더로 개수만 싸게 얻는다(Content-Range: */N).
-async function countRows(base, query) {
-  const res = await fetch(`${base}?select=player_id&${query}`, {
-    method: "GET",
-    headers: { ...HEADERS, Prefer: "count=exact", Range: "0-0" },
-  });
-  if (!res.ok) throw new Error(`count failed: ${res.status}`);
-  const range = res.headers.get("content-range") || "*/0";
-  return Number(range.split("/")[1]) || 0;
-}
-
-// 한 기록의 순위 = 1 + (더 높은 점수 수) + (동점이면서 먼저 등록된 수). 대상은 뷰.
-async function rankOf(score, createdAt) {
-  const [higher, tieEarlier] = await Promise.all([
-    countRows(VIEW, `score=gt.${score}`),
-    countRows(
-      VIEW,
-      `score=eq.${score}&created_at=lt.${encodeURIComponent(createdAt)}`,
-    ),
-  ]);
-  return 1 + higher + tieEarlier;
-}
-
-// 내 최고 기록(뷰의 1줄) + 순위. 없으면 null.
-async function myStanding(playerId) {
-  const res = await fetch(
-    `${VIEW}?select=nickname,score,created_at&player_id=eq.${playerId}&limit=1`,
-    { method: "GET", headers: HEADERS },
+function validate(score, rounds) {
+  return (
+    Number.isInteger(score) &&
+    score >= 0 &&
+    score <= MAX_SCORE &&
+    rounds.length === SCORED_ROUND_COUNT &&
+    rounds.every((value) => Number.isInteger(value) && value >= 0) &&
+    rounds.reduce((sum, value) => sum + value, 0) === score
   );
-  if (!res.ok) throw new Error(`standing failed: ${res.status}`);
-  const [row] = await res.json();
-  if (!row) return null;
-  const rank = await rankOf(row.score, row.created_at);
-  return {
-    best: row.score,
-    createdAt: row.created_at,
-    nickname: row.nickname,
-    rank,
-  };
 }
 
-// 한 판 기록 — 메인은 이것만 부르면 됨.
-// 반환: { ok, score, best, rank, prevBest, prevRank, isNewHigh, total }
-export async function recordPlay({ playerId, nickname, score, rounds }) {
-  if (!validate(score, rounds)) return { ok: false, reason: "invalid" };
-  const prev = await myStanding(playerId); // 이번 판 넣기 전 내 최고/순위
-  const res = await fetch(REST, {
-    method: "POST",
-    headers: { ...HEADERS, Prefer: "return=minimal" },
-    body: JSON.stringify({ player_id: playerId, nickname, score, rounds }),
-  });
-  if (!res.ok) throw new Error(`record failed: ${res.status}`);
-  const now = await myStanding(playerId); // 뷰가 새 최고를 반영
-  const total = await countRows(VIEW, "player_id=not.is.null"); // 참가자 수(뷰=player당 1줄)
-  return {
-    ok: true,
+// 결과 화면의 재시도 버튼도 이 함수를 재사용한다.
+export function preparePlay({ playerId, nickname, score, rounds }) {
+  if (!validate(score, rounds)) return async () => ({ ok: false });
+  const body = JSON.stringify({
+    playerId,
+    requestId: uuidv4(),
     score,
-    best: now.best,
-    rank: now.rank,
-    prevBest: prev ? prev.best : null,
-    prevRank: prev ? prev.rank : null,
-    isNewHigh: !prev || score > prev.best,
-    total,
+    metadata: { nickname, rounds },
+  });
+  let before;
+  let saved = false;
+
+  return async () => {
+    const client = await gameClient();
+    if (before === undefined) before = (await client.getRankings(playerId, 1)).me;
+    if (!saved) {
+      await client.submitScore(body);
+      saved = true;
+    }
+    const { me } = await client.getRankings(playerId, 1);
+    return {
+      ok: true,
+      score,
+      best: me.score,
+      rank: me.rank,
+      prevBest: before?.score,
+      prevRank: before?.rank,
+      isNewHigh: !before || score > before.score,
+    };
   };
 }
 
-// 퍼널 이벤트 1건 기록(visit/game_start/complete). fire-and-forget —
-// 실패해도 게임 흐름엔 절대 영향 없음. keepalive로 새로고침/이탈 중에도 전송 보장.
-export function logEvent(type, playerId) {
-  try {
-    fetch(EVENTS, {
-      method: "POST",
-      headers: { ...HEADERS, Prefer: "return=minimal" },
-      body: JSON.stringify({ player_id: playerId, type }),
-      keepalive: true,
-    }).catch(() => {});
-  } catch {}
-}
-
-// 상위 n + 내 순위. 하이라이트는 닉네임이 아니라 player_id로 판정(동명이인 대응).
-export async function board(playerId, n = 20) {
-  const topRes = await fetch(
-    `${VIEW}?select=player_id,nickname,score,created_at&order=score.desc,created_at.asc&limit=${n}`,
-    { method: "GET", headers: { ...HEADERS, Prefer: "count=exact" } },
-  );
-  if (!topRes.ok) throw new Error(`board failed: ${topRes.status}`);
-  const rows = await topRes.json();
-  const total =
-    Number((topRes.headers.get("content-range") || "*/0").split("/")[1]) || 0;
-  const top = rows.map((e, i) => ({ rank: i + 1, ...e }));
-
-  let me = null;
-  if (playerId) {
-    const s = await myStanding(playerId);
-    if (s) {
-      me = {
-        rank: s.rank,
-        player_id: playerId,
-        nickname: s.nickname,
-        score: s.best,
-        created_at: s.createdAt,
-      };
-    }
-  }
-  return { top, me, total };
+export async function board(playerId, limit) {
+  const client = await gameClient();
+  return client.getRankings(playerId, limit);
 }
 
 // 최소 욕설 필터 (플레이스홀더 — 실제 배포 전 목록 보강)

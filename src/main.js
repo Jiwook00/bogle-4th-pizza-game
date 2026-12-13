@@ -9,12 +9,12 @@ import { ROUNDS, GRADES } from "./config.js";
 import { faceFor } from "./scoring.js";
 import { unlock, sfx } from "./audio.js";
 import {
-  recordPlay,
+  preparePlay,
   board,
   cleanNickname,
   ensurePlayerId,
-  logEvent,
 } from "./ranking.js";
+import { logEvent } from "./analytics.js";
 import { getImage } from "./render.js";
 import { preloadFaces } from "./characters.js";
 
@@ -42,6 +42,7 @@ let game;
   preloadFaces(); // 조각 리액션 마스코트 4종
 })();
 let lastNickname = localStorage.getItem("bogle4th_nick") || "";
+let currentPlay;
 const playerId = ensurePlayerId(); // 첫 진입 시 생성·저장, 이후 동일인 판정 기준
 logEvent("visit", playerId); // 퍼널 1단계: 방문(새로고침마다. 순방문자는 대시보드가 distinct로 집계)
 
@@ -77,8 +78,8 @@ let rankReturnTo = "resultScreen";
 $("startRankBtn").addEventListener("click", async () => {
   rankReturnTo = "startScreen";
   $("backToResult").textContent = "메인으로";
-  await renderBoard();
   show("rankScreen");
+  await renderBoard();
 });
 
 // ---- 인트로 컷신 (사장님 둘, 탭으로 진행) ----
@@ -197,6 +198,7 @@ function playIntro() {
 }
 
 function startGame() {
+  currentPlay = undefined;
   logEvent("game_start", playerId); // 퍼널 2단계: 게임 시작(재도전 포함)
   const skipTutorial = hasPlayedBefore();
   localStorage.setItem(PLAYED_KEY, "1"); // 이후 재도전/재방문은 튜토리얼 스킵
@@ -389,43 +391,51 @@ async function finish(summary) {
     wrap.appendChild(row);
   });
 
-  window._summary = summary;
-
-  // 결과 화면 분기: 닉네임이 저장돼 있으면(재방문) 닉 입력을 건너뛰고 자동 등록.
+  // 닉네임이 있으면 결과 화면에서 바로 제출한다.
+  currentPlay = { summary };
   const returning = !!lastNickname;
   $("playResult").innerHTML = "";
   $("playResult").className = "play-result";
   $("submitState").textContent = "";
+  $("nickInput").value = lastNickname;
+  $("nickInput").hidden = returning;
   $("nickRow").hidden = returning;
-  $("submitBtn").hidden = returning;
+  $("submitBtn").disabled = false;
+  $("submitBtn").textContent = "랭킹 등록";
   $("viewRankBtn").hidden = !returning;
 
-  if (returning) {
-    $("nickInput").value = lastNickname;
-    await autoRecord(summary);
-  } else {
-    $("nickInput").value = "";
-  }
+  if (returning) await submitPlay(currentPlay, lastNickname);
 }
 
-// 재도전(2회차+): 결과 즉시 자동 등록 후 3-state 피드백.
-async function autoRecord(summary) {
+async function submitPlay(play, nickname) {
+  const submit = $("submitBtn");
+  submit.disabled = true;
   $("submitState").textContent = "기록 중…";
   try {
-    const res = await recordPlay({
+    play.record ??= preparePlay({
       playerId,
-      nickname: lastNickname,
-      score: summary.total,
-      rounds: summary.rounds,
+      nickname,
+      score: play.summary.total,
+      rounds: play.summary.rounds,
     });
-    if (!res.ok) {
+    const result = await play.record();
+    if (currentPlay !== play) return;
+    $("nickRow").hidden = true;
+    if (!result.ok) {
       $("submitState").textContent = "점수 검증 실패";
       return;
     }
     $("submitState").textContent = "";
-    renderPlayResult(res);
-  } catch (e) {
-    $("submitState").textContent = "기록 실패 — 나중에 다시";
+    $("viewRankBtn").hidden = false;
+    renderPlayResult(result);
+  } catch {
+    if (currentPlay !== play) return;
+    $("submitState").textContent = "랭킹 기록을 확인하지 못했어요.";
+    $("nickInput").hidden = true;
+    $("nickRow").hidden = false;
+    submit.textContent = "기록 다시 확인";
+  } finally {
+    if (currentPlay === play) submit.disabled = false;
   }
 }
 
@@ -456,6 +466,10 @@ function renderPlayResult(res) {
 
 // ---- 랭킹 등록 (첫 판: 닉네임 입력) ----
 $("submitBtn").addEventListener("click", async () => {
+  if (currentPlay.record) {
+    await submitPlay(currentPlay, lastNickname);
+    return;
+  }
   const nickInput = $("nickInput");
   if (!nickInput.value.trim()) {
     nickInput.classList.remove("is-shake");
@@ -464,38 +478,17 @@ $("submitBtn").addEventListener("click", async () => {
     nickInput.focus();
     return;
   }
-  const nickname = cleanNickname(nickInput.value);
-  const summary = window._summary;
-  localStorage.setItem("bogle4th_nick", nickname);
-  lastNickname = nickname;
-  $("submitState").textContent = "등록 중…";
-  try {
-    const res = await recordPlay({
-      playerId,
-      nickname,
-      score: summary.total,
-      rounds: summary.rounds,
-    });
-    if (!res.ok) {
-      $("submitState").textContent = "점수 검증 실패";
-      return;
-    }
-    $("submitState").textContent = "";
-    $("nickRow").hidden = true;
-    $("submitBtn").hidden = true;
-    $("viewRankBtn").hidden = false;
-    renderPlayResult(res);
-  } catch (e) {
-    $("submitState").textContent = "등록 실패 — 나중에 다시";
-  }
+  lastNickname = cleanNickname(nickInput.value);
+  localStorage.setItem("bogle4th_nick", lastNickname);
+  await submitPlay(currentPlay, lastNickname);
 });
 
 // ---- 랭킹 보기 ----
 $("viewRankBtn").addEventListener("click", async () => {
   rankReturnTo = "resultScreen";
   $("backToResult").textContent = "결과로";
-  await renderBoard();
   show("rankScreen");
+  await renderBoard();
 });
 
 // HTML 특수문자 이스케이프 — 남의 닉네임을 그리므로 저장형 XSS 차단.
@@ -509,22 +502,27 @@ function esc(s) {
   );
 }
 
+let boardLoad;
 async function renderBoard() {
-  const { top, me } = await board(playerId, 100);
   const list = $("rankList");
-  list.innerHTML = "";
-  top.forEach((e) => {
-    const mine = e.player_id === playerId;
-    const row = document.createElement("div");
-    row.className = "rank-row" + (mine ? " me" : "");
-    row.innerHTML = `<span class="rk">${e.rank}</span><span class="nm">${esc(e.nickname)}</span><b>${e.score}</b>`;
-    list.appendChild(row);
-  });
-  if (me && me.rank > 100) {
-    const row = document.createElement("div");
-    row.className = "rank-row me";
-    row.innerHTML = `<span class="rk">${me.rank}</span><span class="nm">${esc(me.nickname)}</span><b>${me.score}</b>`;
-    list.appendChild(row);
+  list.textContent = "랭킹 불러오는 중…";
+  const pending = board(playerId, 100);
+  boardLoad = pending;
+  try {
+    const { rankings, me } = await pending;
+    if (boardLoad !== pending) return;
+    const entries = me && me.rank > 100 ? [...rankings, me] : rankings;
+    list.textContent = entries.length ? "" : "아직 기록이 없어요.";
+    entries.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "rank-row" + (entry.playerId === playerId ? " me" : "");
+      const nickname = entry.metadata?.nickname;
+      const name = typeof nickname === "string" ? nickname : "주방알바";
+      row.innerHTML = `<span class="rk">${entry.rank}</span><span class="nm">${esc(name)}</span><b>${entry.score}</b>`;
+      list.appendChild(row);
+    });
+  } catch {
+    if (boardLoad === pending) list.textContent = "랭킹을 불러오지 못했어요.";
   }
 }
 
