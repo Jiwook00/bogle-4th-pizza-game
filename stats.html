@@ -145,13 +145,13 @@
   <body>
     <div class="wrap">
       <h1>🍕 보글 피자게임 · 퍼널</h1>
-      <div class="sub">방문 → 게임 시작 → 완주 → 등록</div>
+      <div class="sub">방문 → 게임 시작 → 완주</div>
 
       <div class="kpis" id="kpis"></div>
       <div class="funnel" id="funnel">불러오는 중…</div>
 
       <div class="foot">
-        <span>참가자 <b id="players">–</b>명 · 최고 <b id="top">–</b>점</span>
+        <span>이전 랭킹 참가자 <b id="players">–</b>명 · 최고 <b id="top">–</b>점</span>
         <button id="reload">새로고침</button>
       </div>
     </div>
@@ -207,7 +207,6 @@
             ).then((r) => r.json()),
           ]);
 
-          // 등록(registrations) = leaderboard 참가자 수 = players
           const v = f.visits,
             g = f.game_starts,
             c = f.completes;
@@ -232,9 +231,8 @@
               c,
               f.unique_completers || 0,
               pct(c, base),
-              pct(players, Math.max(c, 1)),
-            ) +
-            step("등록", players, players, pct(players, base), null);
+              null,
+            );
 
           $("players").textContent = players.toLocaleString();
           $("top").textContent = topRows?.[0]?.score ?? "–";

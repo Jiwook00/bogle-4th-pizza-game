@@ -732,6 +732,9 @@ h2 {
   width: 100%;
   max-width: 340px;
 }
+.nick-row[hidden] {
+  display: none;
+}
 #nickInput {
   flex: 1;
   padding: 12px 16px;

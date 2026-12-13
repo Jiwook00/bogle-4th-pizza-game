@@ -10,3 +10,6 @@
 
 # Logs
 *.log
+
+# 브라우저용 공통 게임 서버 설정
+/game-server-config.json
